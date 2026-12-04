@@ -591,15 +591,16 @@ class TestApp(unittest.TestCase):
         self.assertEqual(self.app._bo_exts, 1, "1.5 秒内的高频事件应被节流")
 
     def test_blackout_extension_safety_cap(self):
-        """累计黑屏超过 5 分钟后不再延长，防止永久锁屏"""
+        """真实黑屏时长满 5 分钟后不再延长，防止永久锁屏"""
         self.app.cfg["blackout_seconds"] = 10
         self.app.next_run["sleep"] = datetime.now() - timedelta(seconds=1)
         self.app._tick_step()
-        self.app._bo_total = 295          # 已累计 295 秒
+        # 把计时起点拨回 296 秒前：再延 10 秒就超过 5 分钟
+        self.app._bo_started = time.monotonic() - (hf.BLACKOUT_MAX_SECONDS - 4)
         self.app._bo_last_extend = None   # 允许延长（节流不拦）
         ok = self.app._extend_blackout()
-        self.assertFalse(ok, "累计超 5 分钟不应再延长")
-        self.assertLess(self.app._bo_total + 10, 306)  # 上限语义自检
+        self.assertFalse(ok, "满 5 分钟不应再延长")
+        self.assertTrue(self.app._bo_capped, "顶到上限要记下来，结束时好再来一轮")
 
     def test_blackout_first_extension_never_throttled(self):
         """第一次延长必须生效 —— 不能被节流误伤。

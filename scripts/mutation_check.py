@@ -24,11 +24,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "health_float.py")
 ICON = os.path.join(ROOT, "assets", "app-icon.png")
 TEST = "tests.test_brand_refresh"
+TEST_GUILT = "tests.test_guilt_gate"
+TEST_AUTOSTART = "tests.test_autostart"
 
 
-def run_tests():
+def run_tests(target=TEST):
     r = subprocess.run(
-        [sys.executable, "-m", "unittest", TEST],
+        [sys.executable, "-m", "unittest", target],
         cwd=ROOT, capture_output=True, text=True)
     return r.returncode == 0, r.stdout + r.stderr
 
@@ -128,6 +130,177 @@ MUTANTS = [
                    count=2)),
 ]
 
+# —— 第二组：洗澡 / 睡觉黑屏的内疚确认（守卫在 tests/test_guilt_gate.py）——
+# 2026-11-24 用户反馈「鼠标一直在动，黑屏还是没了」之后加的那一整套。
+_CK = ("        if (self._bo_last_click is not None\n"
+       "                and now - self._bo_last_click < GUILT_GAP):")
+_CF = ("        if (self._bo_last_fire is not None\n"
+       "                and now - self._bo_last_fire < 0.2):")
+MUTANTS_GUILT = [
+    ("用户拍板的 5 遍被改成 3 遍",
+     lambda: patch(SRC, "GUILT_ROUNDS = 5", "GUILT_ROUNDS = 3")),
+    ("连点也算数（点击间隔失效）",
+     lambda: patch(SRC, _CK, _CK.replace("< GUILT_GAP)", "< 0.0)"))),
+    ("同一次点击被投递两次算成两下",
+     lambda: patch(SRC, _CF, _CF.replace("< 0.2)", "< 0.0)"))),
+    ("15 分钟后再来一轮被改成半小时",
+     lambda: patch(SRC, "RENAG_MINUTES = 15", "RENAG_MINUTES = 30")),
+    ("真实时长上限从 5 分钟缩回 1 分钟",
+     lambda: patch(SRC, "BLACKOUT_MAX_SECONDS = 300",
+                   "BLACKOUT_MAX_SECONDS = 60")),
+    ("时长上限整个撤掉（黑屏永远不结束）",
+     lambda: patch(SRC,
+                   "        if now - self._bo_started + secs > BLACKOUT_MAX_SECONDS:",
+                   "        if False:")),
+    ("顶到上限不记账（结束时就不追了）",
+     lambda: patch(SRC, "            self._bo_capped = True",
+                   "            self._bo_capped = False")),
+    ("小卡片消失又顺手关掉黑屏",
+     lambda: patch(SRC,
+                   "        if not getattr(self, \"_bo_persist\", False):\n"
+                   "            self._close_blackout()",
+                   "        self._close_blackout()")),
+    ("点过一下之后停手又能蒙混过去",
+     lambda: patch(SRC, "        if self._bo_persist and self._bo_clicks > 0:",
+                   "        if False:")),
+    ("放行之后不再记 15 分钟的账",
+     lambda: patch(SRC, "self._close_blackout(released=True)",
+                   "self._close_blackout()")),
+    ("停手结束也被当成放行（不歇也得追）",
+     lambda: patch(SRC, "released=self._bo_capped", "released=True")),
+    ("顶到上限结束不追",
+     lambda: patch(SRC, "released=self._bo_capped", "released=False")),
+    ("屏幕正黑着时欠的那一轮被划掉",
+     lambda: patch(SRC,
+                   "                if self.blackout is not None:\n"
+                   "                    continue    # 屏幕正黑着：这一轮欠着，账不能划掉\n",
+                   "")),
+    ("勾掉了还追（触发处和队列两道防线一起拆）",
+     lambda: (patch(SRC,
+                    "                if not self._is_done(key):\n"
+                    "                    self.queue.append(key)",
+                    "                if True:\n"
+                    "                    self.queue.append(key)"),
+              _drop_queue_filter())),
+    ("已勾掉的提醒照样弹（两道防线一起拆）",
+     lambda: (patch(SRC,
+                    "                if self._is_done(key):\n"
+                    "                    continue",
+                    "                if False:\n"
+                    "                    continue"),
+              _drop_queue_filter())),
+    ("已勾掉的提醒还挂在倒计时里",
+     lambda: patch(SRC,
+                   "                 if not self._is_done(k)}",
+                   "                 if True}")),
+    ("每秒调度里不再查重提",
+     lambda: patch(SRC, "        self._fire_renag(now)\n", "")),
+    ("洗澡的内疚文案少了一句",
+     lambda: patch(SRC,
+                   "        \"好吧，去忙吧。十五分钟后我还会来。\",\n"
+                   "    ],\n"
+                   "    \"sleep\": [",
+                   "    ],\n"
+                   "    \"sleep\": [")),
+    ("第 5 下按下去立刻放行（最后一句来不及读）",
+     lambda: patch(SRC, "self._bo_release_at = now + GUILT_LINGER",
+                   "self._bo_release_at = now")),
+    ("右键菜单里的勾选项被删掉",
+     lambda: patch(SRC, "        for key in todo:", "        for key in []:")),
+    ("勾一下连默认配置一起改了",
+     lambda: patch(SRC,
+                   "        days = dict(self.cfg.get(\"done_days\") or {})",
+                   "        days = self.cfg.setdefault(\"done_days\", {})")),
+]
+
+# —— 第三组：开机启动（守卫在 tests/test_autostart.py）——
+_MU = ("            ok, why = _mac_autostart(\"register\")\n"
+       "            if not ok:\n"
+       "                return False, why")
+MUTANTS_AUTOSTART = [
+    ("装上就默认开机启动",
+     lambda: patch(SRC, "    \"autostart\": False,", "    \"autostart\": True,")),
+    ("设置面板里没有这个开关",
+     lambda: patch(SRC,
+                   "    (\"autostart\", \"开机启动 🚀 \", \"登录后自动打开\", \"bool\"),\n",
+                   "")),
+    ("现代面板的分组里漏了它",
+     lambda: patch(SRC, "[\"meeting_mode\", \"sound\", \"autostart\"]",
+                   "[\"meeting_mode\", \"sound\"]")),
+    ("状态码编号错位（当天踩过的坑）",
+     lambda: patch(SRC,
+                   "SM_NOT_REGISTERED, SM_ENABLED, SM_REQUIRES_APPROVAL, SM_NOT_FOUND = range(4)",
+                   "SM_UNKNOWN, SM_NOT_REGISTERED, SM_ENABLED, SM_REQUIRES_APPROVAL, "
+                   "SM_NOT_FOUND = range(5)")),
+    ("照苹果文档写成 Swift 方法名（会崩）",
+     lambda: patch(SRC, "send(cls, \"mainAppService\")", "send(cls, \"mainApp\")")),
+    ("不先加载系统框架",
+     lambda: patch(SRC,
+                   "            \"/System/Library/Frameworks/ServiceManagement.framework/\"\n"
+                   "            \"ServiceManagement\")",
+                   "            \"\")")),
+    ("保存设置时不去登记",
+     lambda: patch(SRC,
+                   "        ok, why = apply_autostart(self.cfg)\n"
+                   "        if not ok:\n"
+                   "            _report_autostart(self.root, why)",
+                   "")),
+    ("第一次设置里打开也不登记",
+     lambda: patch(SRC,
+                   "        ok, why = apply_autostart(cfg)\n"
+                   "        if not ok:\n"
+                   "            _report_autostart(root, why)",
+                   "")),
+    ("启动时不和系统对账",
+     lambda: patch(SRC, "    reconcile_autostart(cfg)\n", "")),
+    ("没设上，开关仍停在「开」",
+     lambda: patch(SRC,
+                   "        cfg[\"autostart\"] = False\n"
+                   "        save_config(cfg)\n"
+                   "    return ok, why",
+                   "    return ok, why")),
+    ("从安装镜像里直接打开也放行",
+     lambda: patch(SRC,
+                   "        if exe.startswith(\"/Volumes/\"):\n"
+                   "            return False, \"请先把应用拖进「应用程序」文件夹，再打开开机启动\"",
+                   "        if False:\n"
+                   "            return \"\"")),
+    ("Windows 启动项路径不加引号",
+     lambda: patch(SRC, "f'\"{exe}\"'", "exe")),
+    ("Linux 自启动项不带路径",
+     lambda: patch(SRC, "f\"Exec={_desktop_exec_arg(exe)}\\n\"", "\"Exec=\\n\"")),
+    ("源码运行时假装能开机启动",
+     lambda: patch(SRC,
+                   "        if not enabled:\n"
+                   "            return True, \"\"\n"
+                   "        return False, \"开机启动只在安装版里可用（.app / .exe）\"",
+                   "        return True, \"\"")),
+    ("用户在系统设置里关过也报成功",
+     lambda: patch(SRC,
+                   "            if state == SM_REQUIRES_APPROVAL:\n"
+                   "                return False, (",
+                   "            if False:\n"
+                   "                return False, (")),
+    ("对账时把翻译写反",
+     lambda: patch(SRC,
+                   "{SM_NOT_REGISTERED: False, SM_ENABLED: True}.get(state)",
+                   "{SM_NOT_REGISTERED: True, SM_ENABLED: False}.get(state)")),
+    ("Linux 指向临时挂载目录",
+     lambda: patch(SRC,
+                   "exe = os.environ.get(\"APPIMAGE\") or sys.executable",
+                   "exe = sys.executable")),
+    ("登记失败也报成功",
+     lambda: patch(SRC, _MU, _MU.replace(
+                       "                return False, why", "                return True, \"\""))),
+]
+
+
+def _drop_queue_filter():
+    """拆掉第二道防线：队列里已勾掉的提醒不再被过滤。"""
+    return patch(SRC,
+                 "        self.queue = [k for k in self.queue if not self._is_done(k)]\n",
+                 "")
+
 
 def _flatten_icon():
     from PIL import Image
@@ -155,11 +328,14 @@ def main():
     print("变异测试：故意改坏 → 守卫必须失败")
     print("=" * 68)
 
-    ok, _ = run_tests()
-    if not ok:
-        print("\n✗ 变异前的基线就是红的，先修好再测")
-        return 1
-    print(f"\n基线：未变异的代码 —— 测试通过 ✓\n")
+    groups = [(TEST, MUTANTS), (TEST_GUILT, MUTANTS_GUILT),
+              (TEST_AUTOSTART, MUTANTS_AUTOSTART)]
+    for target, _ in groups:
+        ok, _ = run_tests(target)
+        if not ok:
+            print(f"\n✗ 变异前的基线就是红的（{target}），先修好再测")
+            return 1
+    print(f"\n基线：未变异的代码 —— 三组测试都通过 ✓\n")
 
     backups = {}
     tmp = tempfile.mkdtemp(prefix="hf_mut_")
@@ -178,24 +354,26 @@ def main():
 
     caught, missed = [], []
     try:
-        for desc, mutate in MUTANTS:
-            mutate()
-            passed, out = run_tests()
-            if passed:
-                missed.append(desc)
-                print(f"  ✗ 未抓住：{desc}")
-            else:
-                caught.append(desc)
-                print(f"  ✓ 抓住了：{desc}")
-            # 还原
-            for rel, _ in tracked:
-                shutil.copy2(backups[rel], os.path.join(ROOT, rel))
-            shutil.copy2(icon_backup, ICON)
+        for target, group in groups:
+            for desc, mutate in group:
+                mutate()
+                passed, out = run_tests(target)
+                if passed:
+                    missed.append(desc)
+                    print(f"  ✗ 未抓住：{desc}")
+                else:
+                    caught.append(desc)
+                    print(f"  ✓ 抓住了：{desc}")
+                # 还原
+                for rel, _ in tracked:
+                    shutil.copy2(backups[rel], os.path.join(ROOT, rel))
+                shutil.copy2(icon_backup, ICON)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
     print("\n" + "=" * 68)
-    print(f"抓住 {len(caught)}/{len(MUTANTS)} 个变异")
+    total = sum(len(g) for _, g in groups)
+    print(f"抓住 {len(caught)}/{total} 个变异")
     if missed:
         print("\n以下变异没被抓住（守卫有漏洞）：")
         for m in missed:

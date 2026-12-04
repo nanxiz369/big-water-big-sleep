@@ -91,7 +91,7 @@ BASE_DIR = _base_dir()
 ASSETS_DIR = os.path.join(BASE_DIR, "assets")
 SOUND = "/System/Library/Sounds/Ping.aiff"
 
-VERSION = "1.2.6"
+VERSION = "1.2.7"
 
 
 def _log(msg):
@@ -172,7 +172,9 @@ DEFAULT_CONFIG = {
     "blackout_brief_seconds": 2,  # 眺望/站立提醒先黑屏 N 秒（0 = 关闭）
     "meeting_mode": False,      # 会议模式：开启后提醒永不黑屏
     "sound": True,              # 提醒时是否播放提示音（仅 macOS）
-    "opacity": 0.96             # 舷窗透明度 0~1
+    "opacity": 0.96,            # 舷窗透明度 0~1
+    "done_days": {},            # 当天已勾掉的每日提醒，如 {"shower": "2026-11-24"}
+    "autostart": False,         # 登录后自动打开
 }
 
 # 设置面板字段：(config key, 标题, 说明, 类型)
@@ -189,6 +191,7 @@ SETT_ITEMS = [
     ("blackout_brief_seconds", "眺望/站立黑屏 🌑 ", "先黑屏几秒（0=关）", "int"),
     ("meeting_mode", "会议模式 🎙 ", "开启后提醒永不黑屏", "bool"),
     ("sound", "提示音 🔔 ", "关掉就是静音模式", "bool"),
+    ("autostart", "开机启动 🚀 ", "登录后自动打开", "bool"),
 ]
 
 
@@ -218,6 +221,199 @@ def save_config(cfg):
     except OSError as e:
         _log(f"[health-float] 配置保存失败: {e}")
         return False
+
+
+# ---------------- 开机启动（登录后自动打开） ----------------
+# 三个平台各走各的系统机制：
+#   macOS   SMAppService 登记登录项（系统设置 → 通用 → 登录项 里看得到）
+#   Windows 当前用户的 Run 注册表项（任务管理器 → 启动应用 里看得到）
+#   Linux   ~/.config/autostart/*.desktop
+# 不用 launchd 的 LaunchAgent：那条路上 Tk 拿不到正常的窗口授权，
+# 浮窗会变成怪样子（2026-11-18 桌面乱蹦浮窗就是它干的）。
+AUTOSTART_REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_REG_NAME = "HealthFloat"
+AUTOSTART_DESKTOP = "health-float.desktop"
+
+# SMAppService.status 的取值。编号照系统头文件抄，不能凭印象写
+# （第一版凭印象多编了一个「未知 = 0」，后面全部错位）：
+#   0 未登记  1 已启用  2 已登记但用户没批准  3 找不到这个服务
+SM_NOT_REGISTERED, SM_ENABLED, SM_REQUIRES_APPROVAL, SM_NOT_FOUND = range(4)
+
+
+def _mac_autostart(action):
+    """macOS：通过系统的 SMAppService 登记 / 撤销登录项。
+
+    action 是 "status" / "register" / "unregister"。
+    status 返回 (状态码, "")，其余返回 (成功?, 失败说明)。
+
+    不为这一个调用打包 PyObjC，直接用 ctypes 调 Objective-C 运行时。
+    这里传的全是指针参数，ctypes 的变参调用是安全的。
+    """
+    import ctypes
+
+    try:
+        # SMAppService 这个类在 ServiceManagement 框架里。
+        # 框架没被加载进进程时，运行时查不到这个类，
+        # 表现和「系统版本太旧」一模一样 —— 必须先把它拉进来。
+        ctypes.cdll.LoadLibrary(
+            "/System/Library/Frameworks/ServiceManagement.framework/"
+            "ServiceManagement")
+        objc = ctypes.cdll.LoadLibrary("/usr/lib/libobjc.A.dylib")
+    except OSError as e:
+        return False, f"系统组件加载失败：{e}"
+    objc.objc_getClass.restype = ctypes.c_void_p
+    objc.objc_getClass.argtypes = [ctypes.c_char_p]
+    objc.sel_registerName.restype = ctypes.c_void_p
+    objc.sel_registerName.argtypes = [ctypes.c_char_p]
+
+    def send(recv, name, result=ctypes.c_void_p, args=(), argtypes=()):
+        objc.objc_msgSend.restype = result
+        objc.objc_msgSend.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                      *argtypes]
+        return objc.objc_msgSend(recv, objc.sel_registerName(name.encode()),
+                                 *args)
+
+    cls = objc.objc_getClass(b"SMAppService")
+    if not cls:
+        return False, "这个 macOS 版本不支持（需要 macOS 13 或更新）"
+    # 注意方法名：苹果文档里写的是 Swift 名字 mainApp，
+    # 底层的 Objective-C 方法其实叫 mainAppService。照文档写会直接崩。
+    svc = send(cls, "mainAppService")
+    if not svc:
+        return False, "系统不认为当前程序是一个应用"
+    if action == "status":
+        return int(send(svc, "status", ctypes.c_long)), ""
+
+    err = ctypes.c_void_p()
+    name = ("registerAndReturnError:" if action == "register"
+            else "unregisterAndReturnError:")
+    ok = send(svc, name, ctypes.c_bool, (ctypes.byref(err),),
+              (ctypes.POINTER(ctypes.c_void_p),))
+    if ok:
+        return True, ""
+    why = send(err.value, "localizedDescription") if err.value else None
+    text = send(why, "UTF8String", ctypes.c_char_p) if why else None
+    return False, (text.decode("utf-8", "replace") if text
+                   else "系统没有给出原因")
+
+
+def sync_autostart(enabled):
+    """让系统和设置保持一致。返回 (成功?, 失败说明)。
+
+    本来就一致、什么都不用做的情况也算成功。
+    """
+    frozen = bool(getattr(sys, "frozen", False))
+    if not frozen:
+        if not enabled:
+            return True, ""
+        return False, "开机启动只在安装版里可用（.app / .exe）"
+
+    # AppImage 运行时 sys.executable 指向临时挂载目录，重启就没了
+    exe = os.environ.get("APPIMAGE") or sys.executable
+
+    if sys.platform == "darwin":
+        if exe.startswith("/Volumes/"):
+            return False, "请先把应用拖进「应用程序」文件夹，再打开开机启动"
+        state, why = _mac_autostart("status")
+        if not enabled:
+            if state in (SM_NOT_REGISTERED, SM_NOT_FOUND):
+                return True, ""          # 本来就没登记，撤无可撤
+            return _mac_autostart("unregister")
+        if state != SM_ENABLED:
+            ok, why = _mac_autostart("register")
+            if not ok:
+                return False, why
+            # 登记成功不等于能启动：用户在系统设置里关过的话仍是「未批准」
+            state, _ = _mac_autostart("status")
+            if state == SM_REQUIRES_APPROVAL:
+                return False, ("你之前在系统设置里关过它。请到"
+                               "「系统设置 → 通用 → 登录项」里把"
+                               "「大水大睡大眺望」重新打开。")
+        return True, ""
+
+    try:
+        if os.name == "nt":
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_REG_KEY,
+                                0, winreg.KEY_SET_VALUE) as key:
+                if enabled:
+                    # 路径里有空格（Health Float.exe），必须加引号
+                    winreg.SetValueEx(key, AUTOSTART_REG_NAME, 0,
+                                      winreg.REG_SZ, f'"{exe}"')
+                else:
+                    try:
+                        winreg.DeleteValue(key, AUTOSTART_REG_NAME)
+                    except FileNotFoundError:
+                        pass
+            return True, ""
+
+        base = (os.environ.get("XDG_CONFIG_HOME")
+                or os.path.join(os.path.expanduser("~"), ".config"))
+        path = os.path.join(base, "autostart", AUTOSTART_DESKTOP)
+        if enabled:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("[Desktop Entry]\n"
+                        "Type=Application\n"
+                        "Name=Health Float\n"
+                        f"Exec={_desktop_exec_arg(exe)}\n")
+        elif os.path.exists(path):
+            os.remove(path)
+        return True, ""
+    except OSError as e:
+        return False, str(e)
+
+
+def _desktop_exec_arg(path):
+    """自启动文件 Exec= 一行的引号规则：用双引号，转义反斜杠、双引号、反引号、美元符。
+
+    和 shell 的规则不一样（shell 习惯用单引号），不能直接套。
+    """
+    escape = '\\"`$'
+    for ch in escape:
+        path = path.replace(ch, "\\" + ch)
+    return '"' + path + '"'
+
+
+def apply_autostart(cfg):
+    """把设置里的 autostart 落到系统。没设上就把设置改回去。
+
+    返回 (成功?, 失败说明)。
+    """
+    want = bool(cfg.get("autostart"))
+    ok, why = sync_autostart(want)
+    if not ok and want:
+        cfg["autostart"] = False
+        save_config(cfg)
+    return ok, why
+
+
+def autostart_want(state):
+    """把系统的登录项状态翻译成设置该是多少。判断不了返回 None。
+
+    「已登记但用户没批准」和「找不到」都不动设置：
+    前者要用户自己去系统设置里处理，后者说明系统暂时给不出答案。
+    """
+    return {SM_NOT_REGISTERED: False, SM_ENABLED: True}.get(state)
+
+
+def reconcile_autostart(cfg):
+    """启动时对一下账：用户可能直接在系统设置里改过。"""
+    if not (getattr(sys, "frozen", False) and sys.platform == "darwin"):
+        return
+    state, _ = _mac_autostart("status")
+    want = autostart_want(state)
+    if want is not None and bool(cfg.get("autostart")) != want:
+        cfg["autostart"] = want
+        save_config(cfg)
+
+
+def _report_autostart(parent, why):
+    try:
+        from tkinter import messagebox
+        messagebox.showerror("开机启动没设上", why, parent=parent)
+    except Exception as e:
+        _log(f"[health-float] 开机启动没设上：{why}（弹窗也失败了：{e}）")
 
 
 def parse_hhmm(s):
@@ -307,6 +503,37 @@ ALERT_META = {
     "shower": ("去洗澡啦", "早点洗澡\n晚上睡更香", "🛁", 120, "long"),
     "sleep":  ("该睡觉啦", "放下屏幕\n明天满格自己", "🌙", 120, "long"),
 }
+
+# —— 洗澡 / 睡觉黑屏的内疚确认 ——
+# 黑屏上点一下不再直接放行：每点一下换一句，点满 GUILT_ROUNDS 遍才回去。
+# 相邻两次点击至少隔 GUILT_GAP 秒，连点五下等于没点。
+GUILT_ROUNDS = 5
+GUILT_GAP = 2.0
+GUILT_LINGER = 3.0             # 最后一句读完再放行，停几秒
+RENAG_MINUTES = 15            # 放行之后几分钟再来一轮
+# 黑屏的真实时长上限。以前按「每次延长记 N 秒」记账，
+# 而每次延长实际只换来一两秒，30 次额度一分钟就烧光。
+BLACKOUT_MAX_SECONDS = 300
+
+GUILT_LINES = {
+    "shower": [
+        "真的确定吗？澡不会自己洗完。",
+        "又要拖到十二点才洗，然后湿着头发熬夜？",
+        "再拖下去，人会困得直接躺下，又是没洗的一个晚上。",
+        "现在去，十五分钟就回来了。拖到明天，还得顶着油头赶时间。",
+        "好吧，去忙吧。十五分钟后我还会来。",
+    ],
+    "sleep": [
+        "真的确定吗？又要在熬夜的时候后悔。",
+        "明天起床累累的时候，又会后悔前一晚没早点睡。",
+        "现在困着做的事，明天多半还得重做一遍。",
+        "明天还要早起。现在多醒一小时，早上就少睡一小时。",
+        "好吧，去忙吧。十五分钟后我还会来。",
+    ],
+}
+
+# 右键菜单里的勾选项：当天有效，过零点自动失效
+DONE_LABELS = {"shower": "今晚已经洗过", "sleep": "今晚准备睡了"}
 
 # —— 配色 / 尺寸（固定，不缩放）——
 # 设计 token：一套低饱和莫兰迪灰蓝，跨浮窗/提醒卡/设置面板统一。
@@ -818,7 +1045,7 @@ if HAVE_CTK:
                 ("🌙  每日提醒", ["shower_time", "sleep_time"]),
                 ("🖥  黑屏时长", ["prewarn_seconds", "blackout_seconds",
                                  "blackout_brief_seconds"]),
-                ("🎙  模式开关", ["meeting_mode", "sound"]),
+                ("🎙  模式开关", ["meeting_mode", "sound", "autostart"]),
             ]
             meta = {k: (lb, hint, kind) for k, lb, hint, kind in SETT_ITEMS}
             self.widgets = {}
@@ -937,6 +1164,7 @@ class FloatApp:
         self.blackout = None
         self.black_left = 0
         self.settings_win = None
+        self._renag = {}         # {提醒: (几点再来一轮, 哪一天)}
         self._gear_hover_on = False     # 鼠标当前是否在齿轮热区里
         self._last_tick = None     # 上次 tick 时间（用于休眠唤醒检测）
         self.next_run = self._build_schedule()
@@ -1080,10 +1308,18 @@ class FloatApp:
         return schedule
 
     def _next_event(self):
-        if not self.next_run:
+        # 当天已勾掉的提醒不再参与倒计时
+        cands = {k: t for k, t in self.next_run.items()
+                 if not self._is_done(k)}
+        if not cands:
             return None, 0
-        key = min(self.next_run, key=lambda k: self.next_run[k])
-        return key, int((self.next_run[key] - datetime.now()).total_seconds())
+        key = min(cands, key=lambda k: cands[k])
+        return key, int((cands[key] - datetime.now()).total_seconds())
+
+    def _is_done(self, key):
+        """这条每日提醒今天是否已被勾掉"""
+        days = self.cfg.get("done_days") or {}
+        return days.get(key) == datetime.now().strftime("%Y-%m-%d")
 
     # ---------- 常驻元素（只创建一次） ----------
     def _create_items(self):
@@ -1514,8 +1750,13 @@ class FloatApp:
                         continue
                 elif (now - t).total_seconds() > param.total_seconds() * 2:
                     continue
+                if self._is_done(key):
+                    continue
                 self.queue.append(key)
 
+        self._fire_renag(now)
+        # 排在队列里的时候被勾掉的提醒，不该再弹出来
+        self.queue = [k for k in self.queue if not self._is_done(k)]
         if self.current is None and self.queue:
             self.current = self.queue.pop(0)
             self.auto_left = ALERT_META[self.current][3]
@@ -1638,6 +1879,8 @@ class FloatApp:
             return
         title, sub, icon, _, kind = ALERT_META[key]
         self.black_left = secs
+        self._bo_key = key                   # 黑屏属于哪条提醒（current 会被小卡片清掉）
+        self._bo_started = time.monotonic()  # 真实计时起点
         self._bo_exts = 0                      # 鼠标活动延长次数
         self._bo_persist = (kind == "long")    # 洗澡/睡觉：鼠标还在动就继续黑
         # 注意：这两个时间戳的初值必须是 None，不能用 0.0。
@@ -1647,8 +1890,14 @@ class FloatApp:
         # 结果是第一次延长被直接吞掉 —— 也就是用户反馈的
         # 「动鼠标不继续黑屏」。None 才能表达「没有上次记录」。
         self._bo_last_extend = None           # 上次延长的时刻（时间节流）
-        self._bo_total = 0                    # 累计黑屏秒数（总时长上限）
+        self._bo_capped = False               # 是否已经顶到真实时长上限
         self._bo_msg_until = None             # 「还在工作」提示显示到何时
+        # 内疚确认的状态
+        self._bo_clicks = 0                   # 已经点了几下
+        self._bo_last_click = None            # 上一次算数的点击
+        self._bo_last_fire = None             # 上次收到点击事件（去重用）
+        self._bo_release_at = None            # 点满后几点放行
+        self._bo_flash_until = None           # 「点太快了」显示到何时
 
         bw = tk.Toplevel(self.root)
         self.blackout = bw
@@ -1670,19 +1919,24 @@ class FloatApp:
         self.bo_count = tk.Label(bw, text="", font=ui_font(16, True),
                                  bg="#000000", fg="#5c6b7a")
         self.bo_count.pack()
-        foot = ("还在动鼠标就继续黑屏 · 点一下跳过" if self._bo_persist
-                else "点任意处跳过")
-        tk.Label(bw, text=foot, font=ui_font(10), bg="#000000",
-                 fg="#3a414d").pack(side="bottom", pady=28)
-        bw.bind("<Button-1>", lambda e: self._close_blackout())
+        self.bo_guilt = tk.Label(bw, text="", font=ui_font(17, True),
+                                 bg="#000000", fg="#e6b39a",
+                                 wraplength=sw - 200)
+        self.bo_guilt.pack(pady=(18, 0))
+        self.bo_foot = tk.Label(bw, text="", font=ui_font(10), bg="#000000",
+                                fg="#3a414d")
+        self.bo_foot.pack(side="bottom", pady=28)
+        # 点击和移动都同时绑在遮罩和它的子控件上。
+        # Tk 会把子控件上的事件再投递一次给顶层，所以处理函数里要去重。
+        bw.bind("<Button-1>", lambda e: self._on_bo_click())
         if self._bo_persist:
             # 遮罩盖满全屏：鼠标一动（还在工作）就重置黑屏倒计时
             bw.bind("<Motion>", self._on_bo_motion, add="+")
         for w in bw.winfo_children():
-            w.bind("<Button-1>", lambda e: self._close_blackout())
+            w.bind("<Button-1>", lambda e: self._on_bo_click())
             if self._bo_persist:
                 w.bind("<Motion>", self._on_bo_motion, add="+")
-        self.bo_count.config(text=f"{secs} 秒后回来")
+        self._bo_render(time.monotonic())
         self._bo_last_pos = self._pointer_pos()
         self.root.after(1000, self._bo_tick)
         bw.lift()
@@ -1708,14 +1962,14 @@ class FloatApp:
         if (self._bo_last_extend is not None
                 and now - self._bo_last_extend < 1.5):
             return False
-        # 总时长上限：累计黑屏不超过 5 分钟，绝不把人锁死
-        secs = self._blackout_for(self.current)
-        if self._bo_total + secs > 300:
-            self.bo_count.config(text="已经提醒很久啦 · 点一下关闭")
+        secs = self._blackout_for(self._bo_key)
+        # 真实时长上限：黑屏满 5 分钟就不再延长，绝不把人锁死。
+        # 算的是真实经过的时间，不是延长次数。
+        if now - self._bo_started + secs > BLACKOUT_MAX_SECONDS:
+            self._bo_capped = True
             return False
         self._bo_last_extend = now
         self._bo_exts += 1
-        self._bo_total += secs
         self.black_left = secs
         self._bo_msg_until = now + 3      # 提示文字保持 3 秒
         return True
@@ -1730,8 +1984,85 @@ class FloatApp:
         """
         self._extend_blackout()
 
+    def _bo_alive(self):
+        return bool(self.blackout and self.blackout.winfo_exists())
+
+    def _on_bo_click(self):
+        """黑屏上的一次点击。
+
+        眺望 / 站立（只黑两秒）：点一下就跳过。
+        洗澡 / 睡觉：进内疚确认，每点一下换一句，点满 GUILT_ROUNDS 遍才放行。
+        点第一下就等于说了「我要继续」，所以从此鼠标停下也不再自动结束。
+        """
+        if not self._bo_alive():
+            return
+        if not self._bo_persist:
+            self._close_blackout()
+            return
+        now = time.monotonic()
+        # 同一次点击会从子控件和顶层各投递一次：0.2 秒内的算同一次
+        if (self._bo_last_fire is not None
+                and now - self._bo_last_fire < 0.2):
+            return
+        self._bo_last_fire = now
+        if self._bo_release_at is not None:
+            return
+        if (self._bo_last_click is not None
+                and now - self._bo_last_click < GUILT_GAP):
+            self._bo_flash_until = now + 1.2
+            self._bo_render(now)
+            return
+        self._bo_last_click = now
+        self._bo_clicks += 1
+        self._bo_msg_until = None
+        self._bo_flash_until = None
+        self.bo_guilt.config(text=GUILT_LINES[self._bo_key][self._bo_clicks - 1])
+        if self._bo_clicks >= GUILT_ROUNDS:
+            self._bo_release_at = now + GUILT_LINGER
+        self._bo_render(now)
+
+    def _bo_render(self, now):
+        """把倒计时那行和底部提示刷成当前状态。"""
+        if self._bo_release_at is not None:
+            self.bo_count.config(text="")
+            self.bo_foot.config(text=(
+                f"做完之后右键舷窗勾「{DONE_LABELS[self._bo_key]}」，"
+                "今晚就不再提"))
+            return
+        if self._bo_clicks > 0:
+            self.bo_count.config(text=f"{self._bo_clicks} / {GUILT_ROUNDS}")
+            if self._bo_flash_until is not None and now < self._bo_flash_until:
+                foot = "点太快了，隔两秒再点"
+            else:
+                left = GUILT_ROUNDS - self._bo_clicks
+                foot = f"还要点 {left} 次 · 每次至少隔 {int(GUILT_GAP)} 秒"
+            self.bo_foot.config(text=foot)
+            return
+        # 还没点过：显示倒计时或「还在工作」
+        if (self._bo_msg_until is not None
+                and now < self._bo_msg_until):
+            self.bo_count.config(text="检测到你还在工作 · 继续黑屏休息")
+        elif self._bo_capped:
+            self.bo_count.config(text=f"已经黑了 {BLACKOUT_MAX_SECONDS // 60} 分钟 · 马上结束")
+        else:
+            self.bo_count.config(text=f"{max(self.black_left, 0)} 秒后回来")
+        self.bo_foot.config(text=(
+            "还在动鼠标就继续黑 · 非要继续就点一下"
+            if self._bo_persist else "点任意处跳过"))
+
     def _bo_tick(self):
-        if not (self.blackout and self.blackout.winfo_exists()):
+        if not self._bo_alive():
+            return
+        now = time.monotonic()
+        if self._bo_persist and self._bo_clicks > 0:
+            # 内疚确认中：只剩「点满」和「真实 5 分钟上限」两条出口。
+            if ((self._bo_release_at is not None
+                 and now >= self._bo_release_at)
+                    or now - self._bo_started >= BLACKOUT_MAX_SECONDS):
+                self._close_blackout(released=True)
+                return
+            self._bo_render(now)
+            self.root.after(1000, self._bo_tick)
             return
         # 鼠标位置轮询：比 <Motion> 事件更可靠
         # （无边框顶层窗口在某些情况下收不到 Motion，但坐标一定变）
@@ -1746,20 +2077,44 @@ class FloatApp:
             if self.black_left > 0:
                 self.black_left -= 1
         if self.black_left <= 0:
-            self._close_blackout()
+            # 顶到上限才结束 = 人一直在工作，得再来一轮；
+            # 停手 10 秒自然结束 = 已经歇了，不追。
+            self._close_blackout(released=self._bo_capped)
             return
-        # 「还在工作」的提示保持几秒，别被倒计时立刻盖掉
-        if (self._bo_msg_until is not None
-                and time.monotonic() < self._bo_msg_until):
-            self.bo_count.config(text="检测到你还在工作 · 继续黑屏休息")
-        else:
-            self.bo_count.config(text=f"{max(self.black_left, 0)} 秒后回来")
+        self._bo_render(now)
         self.root.after(1000, self._bo_tick)
 
-    def _close_blackout(self):
+    def _close_blackout(self, released=False):
+        """关掉黑屏。
+
+        released=True 表示是点满内疚确认、或顶到时长上限才放行的：
+        澡还没洗、觉还没睡，RENAG_MINUTES 分钟后再来一轮。
+        """
+        key = getattr(self, "_bo_key", None)
+        persist = getattr(self, "_bo_persist", False)
         if self.blackout and self.blackout.winfo_exists():
             self.blackout.destroy()
         self.blackout = None
+        if released and persist and key and not self._is_done(key):
+            now = datetime.now()
+            self._renag[key] = (now + timedelta(minutes=RENAG_MINUTES),
+                                now.strftime("%Y-%m-%d"))
+
+    def _fire_renag(self, now):
+        """放行后的重提：到点就把同一条提醒重新排进队列。
+
+        只在当天有效；勾掉之后不再重提；屏幕正黑着时先不插队。
+        """
+        today = now.strftime("%Y-%m-%d")
+        for key, (due, day) in list(self._renag.items()):
+            if day != today:
+                del self._renag[key]           # 过了零点，昨天的事不再追
+            elif now >= due:
+                if self.blackout is not None:
+                    continue    # 屏幕正黑着：这一轮欠着，账不能划掉
+                del self._renag[key]
+                if not self._is_done(key):
+                    self.queue.append(key)
 
     # ---------- 设置面板 ----------
     def _open_settings(self):
@@ -1791,9 +2146,33 @@ class FloatApp:
         silent = "🔕  静音模式：开（只弹窗不出声）" \
             if not self.cfg.get("sound", True) else "🔔  静音模式：关（有提示音）"
         menu.add_command(label=silent, command=self._toggle_silent)
+        # 洗澡 / 睡觉提醒设了时间才有「今晚已经做过」这一项
+        todo = [k for k in ("shower", "sleep")
+                if parse_hhmm(self.cfg.get(k + "_time", "") or "")]
+        if todo:
+            menu.add_separator()
+        for key in todo:
+            mark = "☑" if self._is_done(key) else "☐"
+            menu.add_command(label=f"{mark}  {DONE_LABELS[key]}",
+                             command=lambda k=key: self._toggle_done(k))
         menu.add_separator()
         menu.add_command(label="✕  退出", command=self._quit)
         return menu
+
+    def _toggle_done(self, key):
+        """勾掉 / 取消勾掉「今晚已经做过」。当天有效，过零点自动失效。"""
+        # 复制一份再改：cfg 是 DEFAULT_CONFIG 的浅拷贝，
+        # 直接往里写会连默认配置一起改掉。
+        days = dict(self.cfg.get("done_days") or {})
+        today = datetime.now().strftime("%Y-%m-%d")
+        if days.get(key) == today:
+            days.pop(key, None)
+        else:
+            days[key] = today
+            self._renag.pop(key, None)        # 做完了，欠的那一轮不用还了
+        self.cfg["done_days"] = days
+        save_config(self.cfg)
+        self._update_countdown()
 
     def _show_menu(self, e):
         """右键菜单：把所有能力显式列出来，不再依赖隐藏手势"""
@@ -1816,6 +2195,10 @@ class FloatApp:
         self.prewarn = False
         self._resize_to(*BUBBLE)
         self._layout()
+        # 开机启动是登记在系统里的，光存配置不算数
+        ok, why = apply_autostart(self.cfg)
+        if not ok:
+            _report_autostart(self.root, why)
 
     # ---------- 交互 ----------
     def _toggle_meeting(self, e=None):
@@ -1888,7 +2271,11 @@ class FloatApp:
     def _dismiss(self):
         self.current = None
         self.prewarn = False
-        self._close_blackout()
+        # 洗澡 / 睡觉的黑屏自己管自己的命：停手 10 秒、点满内疚确认、
+        # 或者顶到 5 分钟上限。以前小卡片 120 秒自动消失时会顺手把黑屏
+        # 关掉，等于给黑屏硬开了个两分钟的口子。
+        if not getattr(self, "_bo_persist", False):
+            self._close_blackout()
         self._resize_to(*BUBBLE)
         self._layout()
         self._update_countdown()
@@ -1924,6 +2311,7 @@ def main():
     migrate_legacy_config()
     first_run = not os.path.exists(CONFIG_PATH)
     cfg = load_config()
+    reconcile_autostart(cfg)
     root = tk.Tk()
     if first_run:
         root.withdraw()
@@ -1933,6 +2321,10 @@ def main():
         dlg.on_saved = lambda: None
         root.wait_window(dlg)
         save_config(cfg)          # 用户直接关窗也会存下默认值
+        # 第一次设置里就把「开机启动」打开了的情况
+        ok, why = apply_autostart(cfg)
+        if not ok:
+            _report_autostart(root, why)
         root.deiconify()
         # 尺寸先设好；位置要等 FloatApp 创建后由它统一处理
         # （macOS Tk 会忽略映射前的位置参数）。
